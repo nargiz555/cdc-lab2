@@ -16,6 +16,14 @@ seen = {}
 pending = {}
 store = {}
 key_counters = {}
+balance = 1000
+snapshots = {}
+transfer_ids = set()
+
+peer_by_id = {
+    peer.rsplit(":", 1)[0]: peer
+    for peer in PEERS
+}
 messages = []
 received_ids = set()
 lock = threading.Lock()
@@ -135,6 +143,29 @@ def merge_version(key, version):
     store[key] = versions
 
 
+
+# Part 6: Snapshot
+# Assigned defense section: Gulzada Marat
+
+def start_snapshot(snapshot_id):
+    snapshots[snapshot_id] = {
+        "balance": balance,
+        "open": set(peer_by_id),
+        "in_flight": {
+            node: [] for node in peer_by_id
+        }
+    }
+
+    marker = {
+        "_path": "/internal/marker",
+        "id": snapshot_id,
+        "from": NODE_ID
+    }
+
+    for peer in PEERS:
+        outboxes[peer].put(marker)
+
+
 class Handler(BaseHTTPRequestHandler):
 
     def reply(self, status, body):
@@ -159,6 +190,37 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"messages": result})
 
 
+
+        if self.path == "/balance":
+            with lock:
+                result = balance
+
+            return self.reply(200, {"balance": result})
+
+        if self.path.startswith("/snapshot/"):
+            snapshot_id = self.path.split("/", 2)[2]
+
+            with lock:
+                snapshot = snapshots.get(snapshot_id)
+
+                if snapshot is None:
+                    result = None
+                else:
+                    result = {
+                        "done": not snapshot["open"],
+                        "balance": snapshot["balance"],
+                        "in_flight": {
+                            node: list(amounts)
+                            for node, amounts
+                            in snapshot["in_flight"].items()
+                        }
+                    }
+
+            if result is None:
+                return self.reply(404, {"error": "unknown snapshot"})
+
+            return self.reply(200, result)
+
         if self.path.startswith("/kv/"):
             key = self.path[4:]
 
@@ -170,7 +232,66 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
-        global lamport
+        global lamport, balance
+
+
+        if self.path == "/transfer":
+            data = self.body()
+            target = data["to"]
+            amount = data["amount"]
+
+            if target not in peer_by_id or amount <= 0:
+                return self.reply(400, {"error": "invalid transfer"})
+
+            with lock:
+                balance -= amount
+
+                packet = {
+                    "_path": "/internal/transfer",
+                    "id": str(uuid.uuid4()),
+                    "from": NODE_ID,
+                    "amount": amount
+                }
+
+                outboxes[peer_by_id[target]].put(packet)
+
+            return self.reply(200, {"ok": True})
+
+        if self.path == "/internal/transfer":
+            data = self.body()
+
+            with lock:
+                if data["id"] not in transfer_ids:
+                    transfer_ids.add(data["id"])
+                    balance += data["amount"]
+
+                    for snapshot in snapshots.values():
+                        if data["from"] in snapshot["open"]:
+                            snapshot["in_flight"][data["from"]].append(
+                                data["amount"]
+                            )
+
+            return self.reply(200, {"ok": True})
+
+        if self.path == "/snapshot":
+            snapshot_id = str(uuid.uuid4())
+
+            with lock:
+                start_snapshot(snapshot_id)
+
+            return self.reply(200, {"id": snapshot_id})
+
+        if self.path == "/internal/marker":
+            data = self.body()
+            snapshot_id = data["id"]
+
+            with lock:
+                if snapshot_id not in snapshots:
+                    start_snapshot(snapshot_id)
+
+                snapshots[snapshot_id]["open"].discard(data["from"])
+
+            return self.reply(200, {"ok": True})
 
         if self.path == "/say":
             data = self.body()
