@@ -237,10 +237,15 @@ class Handler(BaseHTTPRequestHandler):
 
         if self.path == "/transfer":
             data = self.body()
-            target = data["to"]
-            amount = data["amount"]
+            target = data.get("to") if isinstance(data, dict) else None
+            amount = data.get("amount") if isinstance(data, dict) else None
 
-            if target not in peer_by_id or amount <= 0:
+            if (
+                not isinstance(target, str)
+                or target not in peer_by_id
+                or type(amount) not in (int, float)
+                or not (0 < amount < float("inf"))
+            ):
                 return self.reply(400, {"error": "invalid transfer"})
 
             with lock:
