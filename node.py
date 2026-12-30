@@ -14,6 +14,8 @@ lamport = 0
 vc = {}
 seen = {}
 pending = {}
+store = {}
+key_counters = {}
 messages = []
 received_ids = set()
 lock = threading.Lock()
@@ -31,7 +33,7 @@ def send_worker(peer):
                 conn = http.client.HTTPConnection(peer, timeout=1)
                 conn.request(
                     "POST",
-                    "/internal/message",
+                    message.get("_path", "/internal/message"),
                     json.dumps(message),
                     {"Content-Type": "application/json"}
                 )
@@ -102,6 +104,37 @@ def drain_pending():
             break
 
 
+
+def clock_before(x, y):
+    nodes = set(x) | set(y)
+
+    return (
+        all(x.get(n, 0) <= y.get(n, 0) for n in nodes)
+        and
+        any(x.get(n, 0) < y.get(n, 0) for n in nodes)
+    )
+
+
+def merge_version(key, version):
+    versions = store.get(key, [])
+    incoming = version["vc"]
+
+    for old in versions:
+        if old["vc"] == incoming:
+            return
+
+        if clock_before(incoming, old["vc"]):
+            return
+
+    versions = [
+        old for old in versions
+        if not clock_before(old["vc"], incoming)
+    ]
+
+    versions.append(version)
+    store[key] = versions
+
+
 class Handler(BaseHTTPRequestHandler):
 
     def reply(self, status, body):
@@ -124,6 +157,15 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 result = list(messages)
             return self.reply(200, {"messages": result})
+
+
+        if self.path.startswith("/kv/"):
+            key = self.path[4:]
+
+            with lock:
+                versions = list(store.get(key, []))
+
+            return self.reply(200, {"versions": versions})
 
         self.reply(404, {"error": "not found"})
 
@@ -155,6 +197,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"ok": True})
 
 
+
+        if self.path == "/internal/replicate":
+            data = self.body()
+
+            with lock:
+                merge_version(data["key"], data["version"])
+
+            return self.reply(200, {"ok": True})
+
         if self.path == "/internal/message":
             message = self.body()
 
@@ -167,8 +218,42 @@ class Handler(BaseHTTPRequestHandler):
 
         self.reply(404, {"error": "not found"})
 
+
     def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})
+        if not self.path.startswith("/kv/"):
+            return self.reply(404, {"error": "not found"})
+
+        key = self.path[4:]
+        data = self.body()
+
+        with lock:
+            context = dict(data.get("context", {}))
+
+            counter = max(
+                key_counters.get(key, 0),
+                context.get(NODE_ID, 0)
+            ) + 1
+
+            key_counters[key] = counter
+            context[NODE_ID] = counter
+
+            version = {
+                "value": data["value"],
+                "vc": context
+            }
+
+            merge_version(key, version)
+
+            packet = {
+                "_path": "/internal/replicate",
+                "key": key,
+                "version": version
+            }
+
+            for peer in PEERS:
+                outboxes[peer].put(packet)
+
+        return self.reply(200, {"ok": True})
 
     def log_message(self, *args):
         pass
