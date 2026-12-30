@@ -236,7 +236,10 @@ class Handler(BaseHTTPRequestHandler):
 
 
         if self.path == "/transfer":
-            data = self.body()
+            try:
+                data = self.body()
+            except ValueError:
+                return self.reply(400, {"error": "invalid JSON"})
             target = data.get("to") if isinstance(data, dict) else None
             amount = data.get("amount") if isinstance(data, dict) else None
 
