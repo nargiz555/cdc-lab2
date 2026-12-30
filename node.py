@@ -12,6 +12,8 @@ PEERS = os.environ["PEERS"].split(",")
 
 lamport = 0
 vc = {}
+seen = {}
+pending = {}
 messages = []
 received_ids = set()
 lock = threading.Lock()
@@ -49,6 +51,55 @@ def send_worker(peer):
             time.sleep(0.2)
 
         outboxes[peer].task_done()
+
+
+
+def append_chat(message):
+    sender = message["from"]
+
+    received_ids.add(message["id"])
+
+    messages.append({
+        "text": message["text"],
+        "from": sender,
+        "lamport": message["lamport"],
+        "vc": message["vc"],
+        "seen": message["seen"]
+    })
+
+    seen[sender] = seen.get(sender, 0) + 1
+
+
+def drain_pending():
+    global lamport
+
+    while True:
+        delivered = False
+
+        for message_id, message in list(pending.items()):
+
+            ready = all(
+                seen.get(node, 0) >= counter
+                for node, counter in message["seen"].items()
+            )
+
+            if not ready:
+                continue
+
+            lamport = max(lamport, message["lamport"]) + 1
+
+            for node, counter in message["vc"].items():
+                vc[node] = max(vc.get(node, 0), counter)
+
+            vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
+
+            append_chat(message)
+            del pending[message_id]
+
+            delivered = True
+
+        if not delivered:
+            break
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -91,43 +142,26 @@ class Handler(BaseHTTPRequestHandler):
                     "text": data["text"],
                     "from": NODE_ID,
                     "lamport": lamport,
-                    "vc": dict(vc)
+                    "vc": dict(vc),
+                    "seen": dict(seen)
                 }
 
-                received_ids.add(message["id"])
-
-                messages.append({
-                    "text": message["text"],
-                    "from": message["from"],
-                    "lamport": message["lamport"],
-                    "vc": message["vc"]
-                })
+                append_chat(message)
+                drain_pending()
 
                 for peer in PEERS:
                     outboxes[peer].put(message)
 
             return self.reply(200, {"ok": True})
 
+
         if self.path == "/internal/message":
             message = self.body()
 
             with lock:
                 if message["id"] not in received_ids:
-                    received_ids.add(message["id"])
-
-                    lamport = max(lamport, message["lamport"]) + 1
-
-                    for node, counter in message["vc"].items():
-                        vc[node] = max(vc.get(node, 0), counter)
-
-                    vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
-
-                    messages.append({
-                        "text": message["text"],
-                        "from": message["from"],
-                        "lamport": message["lamport"],
-                    "vc": message["vc"]
-                    })
+                    pending.setdefault(message["id"], message)
+                    drain_pending()
 
             return self.reply(200, {"ok": True})
 
